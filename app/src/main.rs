@@ -14,7 +14,7 @@ use violet::Canvas;
 
 mod fingers;
 
-use fingers::{Fingers, FIRST, SLOTS};
+use fingers::{Fingers, Told, FIRST, SLOTS};
 
 // Not in the tests on a Mac: a lock itself needs memory there.
 #[cfg(target_os = "linux")]
@@ -25,9 +25,6 @@ static HEAP: synth::heap::Heap = synth::heap::Heap::new();
 const FIRST_KEY: u8 = SLOTS;
 /// A key reports only that it was pressed, so its pad is held for this time.
 const KEY_TIME: Duration = Duration::from_millis(480);
-/// At the foot of the screen, where a swipe home begins, a tap is reported once it is over, with
-/// no time in it: it lasts this long.
-const TAP_TIME: Duration = Duration::from_millis(80);
 
 struct App {
     screen: Screen,
@@ -40,10 +37,6 @@ struct App {
     start: Instant,
     front: bool,
     fingers: Fingers,
-    /// When the first finger came down (the phone's clock).
-    down_at: u64,
-    /// The lift of a tap, and when it counts.
-    tap: Option<(Instant, Event)>,
     /// A finger did something since the last frame.
     touched: bool,
     /// When the pads of the keys are let go.
@@ -70,8 +63,6 @@ fn main() -> std::io::Result<()> {
         start: Instant::now(),
         front: true,
         fingers: Fingers::default(),
-        down_at: 0,
-        tap: None,
         touched: false,
         keys: [None; 7],
         out: Vec::new(),
@@ -93,7 +84,7 @@ impl App {
             } else if frame.is_none() {
                 frame = Some(now + self.screen.vsync_due().unwrap_or_else(violet::frame::due));
             }
-            let late = self.keys.into_iter().flatten().chain(self.tap.map(|(at, _)| at));
+            let late = self.keys.into_iter().flatten().chain(self.fingers.next_late());
             let first = match late.chain(frame).min() {
                 Some(at) => events.recv_timeout(at.saturating_duration_since(now)),
                 None if self.ui.as_mut().is_some_and(Ui::prepare) => events.recv_timeout(Duration::ZERO),
@@ -142,13 +133,10 @@ impl App {
     /// Returns false when the app shall end.
     fn handle(&mut self, event: &Event) -> bool {
         match event.kind {
-            TOUCH_UP if event.t_us == self.down_at => self.tap = Some((Instant::now() + TAP_TIME, *event)),
             TOUCH_DOWN..=TOUCH_UP | MT_DOWN..=MT_UP => {
-                if event.kind == TOUCH_DOWN {
-                    self.end_tap();
-                    self.down_at = event.t_us;
-                }
-                self.finger(event);
+                let mut told = Vec::new();
+                self.fingers.follow(event, Instant::now(), &mut told);
+                self.touch(told);
             }
             KEY_DOWN if event.code == KEY_ENTER => self.typed('\n'),
             KEY_DOWN if event.code == KEY_BACKSPACE => self.typed('\u{8}'),
@@ -173,24 +161,14 @@ impl App {
         true
     }
 
-    fn finger(&mut self, event: &Event) {
-        if let Some((finger, phase)) = self.fingers.follow(event) {
-            self.touch(finger, phase, event.x, event.y);
-        }
-    }
-
-    fn end_tap(&mut self) {
-        if let Some((_, lift)) = self.tap.take() {
-            self.finger(&lift);
-        }
-    }
-
-    fn touch(&mut self, finger: u8, phase: Touch, x: i32, y: i32) {
+    fn touch(&mut self, told: impl IntoIterator<Item = Told>) {
         let now = self.now();
-        if let Some(ui) = &mut self.ui {
-            ui.touch(finger, phase, x, y, &self.view, now, &mut self.out);
+        for (finger, phase, x, y) in told {
+            if let Some(ui) = &mut self.ui {
+                ui.touch(finger, phase, x, y, &self.view, now, &mut self.out);
+            }
+            self.touched = true;
         }
-        self.touched = true;
         self.send();
     }
 
@@ -209,12 +187,11 @@ impl App {
         self.send();
     }
 
-    /// Ends the tap and the keys whose time is over.
+    /// Ends the taps and the keys whose time is over.
     fn lift_late(&mut self) {
         let now = Instant::now();
-        if self.tap.is_some_and(|(at, _)| at <= now) {
-            self.end_tap();
-        }
+        let taps = self.fingers.late(now);
+        self.touch(taps);
         for (finger, key) in (FIRST_KEY..).zip(&mut self.keys) {
             if key.take_if(|until| *until <= now).is_some() {
                 self.out.push(Input::Lift { finger });
@@ -225,9 +202,8 @@ impl App {
 
     /// Another app comes to the front: everything is let go and the loop stops.
     fn leave(&mut self) {
-        (0..SLOTS).chain([FIRST]).for_each(|finger| self.touch(finger, Touch::Cancel, 0, 0));
+        self.touch((0..SLOTS).chain([FIRST]).map(|finger| (finger, Touch::Cancel, 0, 0)));
         self.fingers = Fingers::default();
-        self.tap = None;
         self.keys = [None; 7];
         self.out.push(Input::Leave);
         self.send();
