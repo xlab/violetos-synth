@@ -83,7 +83,7 @@ pub struct Instrument {
     /// The strip of layers comes up: 0 to 1.
     strip_way: Glide,
     /// A view has been drawn, so what changes from now on moves.
-    pub begun: bool,
+    begun: bool,
 
     // what the screen shows; nothing of it is known when `whole` is drawn next
     whole: bool,

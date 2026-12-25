@@ -7,7 +7,7 @@
 //!
 //! All of them start with a format byte and end with a checksum. A damaged file is skipped.
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, ErrorKind, Write};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -35,13 +35,9 @@ pub fn load(dir: &Path) -> (Sound, Vec<Track>) {
 
 /// Writes what changed. Slow on a phone: not for the thread that plays.
 pub fn save(dir: &Path, saves: &Saves) -> io::Result<()> {
-    if let Some(sound) = &saves.sound {
-        fs::write(dir.join("synth"), sealed(pack_sound(sound).to_vec()))?;
-    }
-    match &saves.tracks {
-        Some(tracks) => save_tracks(dir, tracks),
-        None => Ok(()),
-    }
+    let tracks = saves.tracks.as_ref().map_or(Ok(()), |tracks| save_tracks(dir, tracks));
+    let sound = saves.sound.as_ref().map_or(Ok(()), |sound| fs::write(dir.join("synth"), sealed(pack_sound(sound).to_vec())));
+    tracks.and(sound)
 }
 
 fn save_tracks(dir: &Path, tracks: &[Arc<Track>]) -> io::Result<()> {
@@ -68,17 +64,28 @@ fn save_tracks(dir: &Path, tracks: &[Arc<Track>]) -> io::Result<()> {
         newest = number;
         let free = FILES.map(|c| path(dir, c)).filter(|path| files.iter().all(|f| f.path != *path));
         // A name without a file rather than a damaged file.
-        let path = free.min_by_key(|path| path.exists()).ok_or(io::ErrorKind::StorageFull)?;
-        let mut file = File::create(&path)?;
-        file.write_all(&sealed([&number.to_le_bytes()[..], &body].concat()))?;
-        // The new one is on the disk before the old one goes. Not every volume can say so.
-        let _ = file.sync_all();
+        let path = free.min_by_key(|path| path.exists()).ok_or(ErrorKind::StorageFull)?;
+        // The new one is on the disk before the old one goes.
+        if let Err(error) = write(&path, &sealed([&number.to_le_bytes()[..], &body].concat())) {
+            let _ = fs::remove_file(&path);
+            return Err(error);
+        }
         if let Some(n) = old {
             fs::remove_file(files.remove(n).path)?;
         }
         files.push(Saved { path, number, body, track: Track::clone(track) });
     }
     Ok(())
+}
+
+/// The phone says only in `sync_all` that the volume is full. Not every volume can say so.
+fn write(path: &Path, data: &[u8]) -> io::Result<()> {
+    let mut file = File::create(path)?;
+    file.write_all(data)?;
+    file.sync_all().or_else(|error| match error.kind() {
+        ErrorKind::InvalidInput | ErrorKind::Unsupported => Ok(()),
+        _ => Err(error),
+    })
 }
 
 struct Saved {

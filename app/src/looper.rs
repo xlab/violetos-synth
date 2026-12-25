@@ -173,6 +173,13 @@ impl Looper {
         std::mem::take(&mut self.saves)
     }
 
+    /// What was shown as saved is not.
+    pub fn not_saved(&mut self, why: &str) {
+        self.text = "Not saved".into();
+        self.small = why.into();
+        self.dirty = true;
+    }
+
     pub fn input(&mut self, sounds: &mut impl Sounds, input: Input) {
         self.now = sounds.now();
         match input {
@@ -759,6 +766,8 @@ impl Looper {
         self.tracks.insert(0, track.clone());
         self.saves.tracks = Some(self.tracks.clone());
         self.dirty = false;
+        // The glass moves until it is known whether the phone could store it.
+        self.tail = self.now + TAIL;
         self.show("Saved".into());
         self.small = track.name.clone();
         self.current = Some(track);

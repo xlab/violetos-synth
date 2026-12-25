@@ -5,7 +5,6 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use synth::audio::Player;
-use synth::engine::Engine;
 use synth::looper::Looper;
 use synth::store;
 use synth::types::{Input, Sheet, View};
@@ -16,6 +15,11 @@ use violet::Canvas;
 mod fingers;
 
 use fingers::{Fingers, FIRST, SLOTS};
+
+// Not in the tests on a Mac: a lock itself needs memory there.
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static HEAP: synth::heap::Heap = synth::heap::Heap::new();
 
 /// The keys 1 to 7 play as fingers of their own.
 const FIRST_KEY: u8 = SLOTS;
@@ -48,30 +52,22 @@ struct App {
 }
 
 fn main() -> std::io::Result<()> {
-    let start = Instant::now();
+    let dir = PathBuf::from("/data");
+    let (sound, tracks) = store::load(&dir);
+    // Its thread gets the engine ready while this one draws.
+    let player = Player::start(Looper::new(sound, tracks), dir);
     let events = events()?;
     // Without it there is still the first finger.
     enable_multitouch();
     let mut screen = Screen::open()?;
-    let mut canvas = screen.canvas();
-    let dir = PathBuf::from("/data");
-    let (sound, tracks) = store::load(&dir);
-    let looper = Looper::new(sound, tracks);
-    let (view, wave) = (looper.view(0.0), [0.0; 2048]);
-    let mut ui = Ui::new();
-    if let Some(rows) = ui.draw(&mut canvas, &view, &wave, 0.0) {
-        screen.show(&canvas, rows);
-    }
-    // The engine takes a while to make: the first picture is there before it.
-    let player = Player::start(looper, Engine::new(), dir);
     let mut app = App {
+        canvas: screen.canvas(),
         screen,
-        canvas,
-        ui: Some(ui),
+        ui: Some(Ui::new()),
         player,
-        view,
-        wave,
-        start,
+        view: View::default(),
+        wave: [0.0; 2048],
+        start: Instant::now(),
         front: true,
         fingers: Fingers::default(),
         down_at: 0,
@@ -80,6 +76,7 @@ fn main() -> std::io::Result<()> {
         keys: [None; 7],
         out: Vec::new(),
     };
+    app.draw();
     app.run(&events);
     app.player.send(Input::Leave);
     app.player.finish();
@@ -99,6 +96,7 @@ impl App {
             let late = self.keys.into_iter().flatten().chain(self.tap.map(|(at, _)| at));
             let first = match late.chain(frame).min() {
                 Some(at) => events.recv_timeout(at.saturating_duration_since(now)),
+                None if self.ui.as_mut().is_some_and(Ui::prepare) => events.recv_timeout(Duration::ZERO),
                 None => events.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
             let first = match first {

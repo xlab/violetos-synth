@@ -1,13 +1,12 @@
 //! The sound thread without a sound device: it goes on by the clock.
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use synth::audio::Player;
-use synth::engine::Engine;
 use synth::looper::Looper;
 use synth::store;
-use synth::types::{Input, Sound, View};
+use synth::types::{Input, Sheet, Sound, View};
 
 /// Looks until `done`, two seconds at most.
 fn look(player: &mut Player, done: impl Fn(&View, &[f32; 2048]) -> bool) -> View {
@@ -22,11 +21,15 @@ fn look(player: &mut Player, done: impl Fn(&View, &[f32; 2048]) -> bool) -> View
     panic!("not in two seconds: {view:?}");
 }
 
+fn folder() -> PathBuf {
+    let tests = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    (0..).map(|n| tests.join(format!("audio-{n}"))).find(|dir| std::fs::create_dir(dir).is_ok()).unwrap()
+}
+
 #[test]
 fn it_plays_by_the_clock_and_saves() {
-    let tests = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    let dir = (0..).map(|n| tests.join(format!("audio-{n}"))).find(|dir| std::fs::create_dir(dir).is_ok()).unwrap();
-    let mut player = Player::start(Looper::new(Sound::default(), Vec::new()), Engine::new(), dir.clone());
+    let dir = folder();
+    let mut player = Player::start(Looper::new(Sound::default(), Vec::new()), dir.clone());
     assert!(!player.behind());
     assert!(!look(&mut player, |_, _| true).sounding);
 
@@ -52,4 +55,25 @@ fn it_plays_by_the_clock_and_saves() {
     player.send(Input::NextKey);
     player.finish();
     assert_eq!(store::load(&dir).0.key, 7);
+}
+
+#[test]
+fn a_track_that_could_not_be_stored_is_not_shown_as_saved() {
+    let dir = folder().join("missing");
+    let mut player = Player::start(Looper::new(Sound::default(), Vec::new()), dir.clone());
+    for input in [Input::Loop, Input::Press { finger: 0, pad: 0 }, Input::Loop, Input::Lift { finger: 0 }, Input::Save] {
+        player.send(input);
+        thread::sleep(Duration::from_millis(100));
+    }
+    player.send(Input::ConfirmSave);
+    let view = look(&mut player, |view, _| view.text == "Not saved");
+    assert_eq!(view.small, "The storage failed");
+    // It is not taken for saved, and can be saved again.
+    player.send(Input::New);
+    look(&mut player, |view, _| view.sheet == Sheet::Confirm);
+    std::fs::create_dir(&dir).unwrap();
+    player.send(Input::SaveFirst);
+    player.send(Input::ConfirmSave);
+    player.finish();
+    assert_eq!(store::load(&dir).1[0].name, "Track 01");
 }

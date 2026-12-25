@@ -56,6 +56,7 @@ pub struct Ui {
     holds: [Option<Hold>; FINGERS],
     panel: Option<Panel>,
     /// While a sheet covers it the instrument goes on here, and the screen shows it darkened.
+    /// It has no size until it is needed.
     stage: Canvas,
     covered: bool,
     /// The sheets have been got ready.
@@ -77,7 +78,7 @@ impl Ui {
             instrument: Instrument::new(),
             holds: [const { None }; FINGERS],
             panel: None,
-            stage: Canvas::new(SCREEN.x1 as usize, SCREEN.y1 as usize),
+            stage: Canvas::new(0, 0),
             covered: false,
             ready: false,
             late: Vec::new(),
@@ -147,12 +148,33 @@ impl Ui {
         panel.press(&[key], out);
     }
 
+    /// In a pause, does a part of what the first sheet needs, so that it comes at once. Returns
+    /// false when nothing is left to do.
+    pub fn prepare(&mut self) -> bool {
+        if self.covered || self.ready {
+            return false;
+        }
+        if !self.set_stage() {
+            sheets::warm(&mut self.stage);
+            self.ready = true;
+        }
+        true
+    }
+
+    /// Returns false when the stage was there.
+    fn set_stage(&mut self) -> bool {
+        let new = self.stage.px.is_empty();
+        if new {
+            self.stage = Canvas::new(SCREEN.x1 as usize, SCREEN.y1 as usize);
+        }
+        new
+    }
+
     /// Draws what changed since the last call and returns the rows to present.
     pub fn draw(&mut self, c: &mut Canvas, view: &View, wave: &[f32; 2048], now: f64) -> Option<Rect> {
         self.follow(view);
-        if self.instrument.begun && !std::mem::replace(&mut self.ready, true) && !self.covered {
-            // the keyboard's font takes a third of a second to read: now, not when a track is saved
-            sheets::warm(&mut self.stage);
+        if self.panel.is_some() {
+            self.set_stage();
         }
         let presses = |hold: &Hold| match hold {
             Hold::Button { does, on: true, .. } => Some(does.clone()),
@@ -192,7 +214,7 @@ impl Ui {
 
     /// Whether the next frame will differ with no new view and no touch.
     pub fn animating(&self, view: &View, now: f64) -> bool {
-        !self.ready || self.instrument.moving(view, now) || self.panel.as_ref().is_some_and(Panel::moving)
+        self.instrument.moving(view, now) || self.panel.as_ref().is_some_and(Panel::moving)
     }
 
     /// The next `draw` paints everything.
@@ -410,6 +432,20 @@ mod tests {
         assert_eq!(tap(&mut ui, &open, (658, 1238)), [Input::CloseSheet]);
         assert_eq!(tap(&mut ui, &open, (200, 1238)), []);
         assert_eq!(tap(&mut ui, &view(), KEY), [Input::NextKey]);
+    }
+
+    #[test]
+    fn a_sheet_is_the_same_whatever_was_got_ready() {
+        let naming = Sheet::Name { name: "Track 01".into(), status: "", can_save: true, button: "Save track" };
+        let drawn = |pauses: usize| {
+            let (mut ui, mut c, mut now) = (Ui::new(), Canvas::new(720, 1600), 9.0);
+            settle(&mut ui, &mut c, &view(), &mut now);
+            assert_eq!((0..pauses).filter(|_| ui.prepare()).count(), pauses.min(2));
+            settle(&mut ui, &mut c, &View { sheet: naming.clone(), ..view() }, &mut now);
+            c.px.to_vec()
+        };
+        let unready = drawn(0);
+        assert!(drawn(1) == unready && drawn(3) == unready);
     }
 
     #[test]

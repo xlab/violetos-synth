@@ -84,6 +84,11 @@ impl Engine {
         }
     }
 
+    /// Gets a part of the hall ready that will be needed later. Returns false when there is none left.
+    pub fn prepare(&mut self) -> bool {
+        self.hall.prepare()
+    }
+
     /// The next frames, any number.
     pub fn render(&mut self, out: &mut [[f32; 2]]) {
         for out in out.chunks_mut(BLOCK) {

@@ -1,6 +1,7 @@
 //! Saved files: what is kept, and what a crash or damage can do.
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -179,6 +180,38 @@ fn a_crash_while_saving_loses_no_track() {
     tracks.remove(0);
     folder.keep(&tracks);
     assert_eq!((folder.files().len(), folder.names().contains(&changed.name)), (15, false));
+}
+
+#[test]
+fn a_folder_that_takes_nothing_keeps_what_it_has() {
+    let folder = Folder::new("closed");
+    let mut random = Random(13);
+    let mut tracks = vec![Arc::new(random.track("A", 1, 9))];
+    folder.keep(&tracks);
+    let before = folder.files();
+    // The same track again, and a new one.
+    tracks[0] = Arc::new(random.track("A", 2, 9));
+    tracks.insert(0, Arc::new(random.track("B", 1, 9)));
+    let saves = Saves { sound: None, tracks: Some(tracks.clone()) };
+    let writable = |on: bool| {
+        fs::set_permissions(&folder.0, fs::Permissions::from_mode(if on { 0o755 } else { 0o555 })).unwrap();
+    };
+    writable(false);
+    let refused = save(&folder.0, &saves);
+    writable(true);
+    assert!(refused.is_err());
+    assert_eq!(folder.files(), before);
+    folder.keep(&tracks);
+    assert_eq!(folder.names(), ["B", "A"]);
+}
+
+#[test]
+fn settings_that_cannot_be_written_do_not_stop_a_track() {
+    let folder = Folder::new("settings");
+    fs::create_dir(folder.0.join("synth")).unwrap();
+    let track = Arc::new(Random(15).track("A", 1, 9));
+    assert!(save(&folder.0, &Saves { sound: Some(Sound::default()), tracks: Some(vec![track]) }).is_err());
+    assert_eq!(folder.names(), ["A"]);
 }
 
 #[test]

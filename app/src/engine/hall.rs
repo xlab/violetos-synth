@@ -4,10 +4,13 @@
 //! being late. What lies further back than a third of a second goes in pieces of 8192, which is much
 //! less work. Each piece's work is cut into steps of similar size and spread until its result is due.
 //!
+//! The spectra of the noise take the phone too long to compute them all at the start. The pieces
+//! that are not needed for the first third of a second are computed later: `prepare` takes one
+//! each time, and while there is sound each comes, in steps as well, before it is needed.
+//!
 //! The instrument has next to nothing above 12 kHz (at most -69 dB, with every dial at its end), so
 //! the hall leaves that out: only the lower half of each spectrum is kept and computed.
 use super::fft::{quarters, quarters_mut, Complex, Fft};
-use super::RATE;
 
 const LENGTH: usize = 326_400; // 6.8 s
 const SILENCE: usize = 1392; // 29 ms
@@ -19,13 +22,25 @@ const TURN: usize = SILENCE + EARLY_PIECES * EARLY;
 
 pub struct Hall {
     sections: [Section; 2],
+    /// The response from the first piece on that is not ready.
+    response: Response,
 }
+
+type Response = Box<dyn Iterator<Item = [f32; 2]> + Send>;
 
 impl Hall {
     pub fn new() -> Hall {
-        let mut response = response();
-        let early = Section::new(EARLY, SILENCE, EARLY_PIECES, &mut response);
-        Hall { sections: [early, Section::new(LATE, TURN, (LENGTH - TURN).div_ceil(LATE), &mut response)] }
+        let mut response: Response = Box::new(response());
+        let mut early = Section::new(EARLY, SILENCE, EARLY_PIECES);
+        while early.prepare(&mut response) {}
+        let mut late = Section::new(LATE, TURN, (LENGTH - TURN).div_ceil(LATE));
+        late.prepare(&mut response);
+        Hall { sections: [early, late], response }
+    }
+
+    /// Gets one more piece ready. Returns false when there is none left.
+    pub fn prepare(&mut self) -> bool {
+        self.sections[1].prepare(&mut self.response)
     }
 
     /// Takes in the next frames and gives the hall's answer.
@@ -34,7 +49,7 @@ impl Hall {
         out_left.fill(0.0);
         out_right.fill(0.0);
         for section in &mut self.sections {
-            section.run([left, right], [out_left, out_right]);
+            section.run([left, right], [out_left, out_right], &mut self.response);
         }
     }
 
@@ -47,13 +62,13 @@ fn random(seed: u32) -> u32 {
     seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)
 }
 
+/// Scales the noise like a ConvolverNode with `normalize` does it.
+const SCALE: f32 = 0.011_813_866;
+
 /// The left and the right side of the impulse response after its silence, frame by frame: it would
 /// take 2.6 MB, and new memory is slow on the phone.
 fn response() -> impl Iterator<Item = [f32; 2]> {
-    // Scaled like a ConvolverNode with `normalize` does it.
-    let power: f64 = noise().flatten().map(|x| x as f64 * x as f64).sum();
-    let scale = 0.00125 * 44100.0 / RATE as f64 / (power / (2 * LENGTH) as f64).sqrt();
-    noise().map(move |sides| sides.map(|x| x * scale as f32))
+    noise().map(|sides| sides.map(|x| x * SCALE))
 }
 
 fn noise() -> impl Iterator<Item = [f32; 2]> {
@@ -85,6 +100,8 @@ struct Section {
     size: usize,
     first: usize,
     pieces: usize,
+    /// So many of them are ready: `response` and `heard` have the room of these.
+    ready: usize,
     fft: Fft,
     response: Vec<f32>,
     /// The spectra of the last `pieces` inputs, a ring, and which of them are not silent.
@@ -103,18 +120,18 @@ struct Section {
 }
 
 impl Section {
-    /// Takes its pieces, of which the first one begins at frame `first`, from the response.
-    fn new(size: usize, first: usize, pieces: usize, response: &mut impl Iterator<Item = [f32; 2]>) -> Section {
+    /// Of `pieces` pieces, of which the first one begins at frame `first`. None is ready.
+    fn new(size: usize, first: usize, pieces: usize) -> Section {
         let mut section = Section {
             size,
             first,
             pieces,
+            ready: 0,
             fft: Fft::new(2 * size),
-            response: vec![0.0; pieces * 2 * size],
-            // Not zeros, which would get their memory only when a sound is to be computed in time.
-            heard: vec![1.0; pieces * 2 * size],
+            response: Vec::with_capacity(pieces * 2 * size),
+            heard: Vec::with_capacity(pieces * 2 * size),
             loud: vec![false; pieces],
-            newest: 0,
+            newest: pieces - 1,
             input: Complex::new(2 * size),
             playing: Complex::new(size),
             next: Complex::new(size),
@@ -124,28 +141,55 @@ impl Section {
             sum: vec![0.0; 2 * size],
         };
         section.step = section.steps();
-        for piece in 0..pieces {
-            let work = &mut section.work[0];
-            work.re.fill(0.0);
-            work.im.fill(0.0);
-            for (i, [left, right]) in response.take(size).enumerate() {
-                (work.re[i], work.im[i]) = (left, right);
-            }
-            for step in 0..section.fft.steps() {
-                section.transform(step);
-            }
-            // Twice the spectrum, here and in `split` of the input; and the inverse transform's size.
-            let scale = 1.0 / (8 * size) as f32;
-            let spectrum = &mut section.response[piece * 2 * size..][..2 * size];
-            split(&section.work[0], spectrum);
-            spectrum.iter_mut().for_each(|x| *x *= scale);
-        }
         section
     }
 
+    /// The steps after a piece of input: forward, split, the products, join, and back. Then one more
+    /// piece of the response is got ready, as the next input may need it.
     fn steps(&self) -> usize {
-        // Forward, split, the products, join, and back.
+        self.answer_steps() + if self.ready < self.pieces { self.fft.steps() + 2 } else { 0 }
+    }
+
+    fn answer_steps(&self) -> usize {
         2 * self.fft.steps() + self.pieces + 2
+    }
+
+    /// Gets the next piece ready, after the steps that are not yet due. False if all were.
+    fn prepare(&mut self, response: &mut Response) -> bool {
+        if self.ready == self.pieces {
+            return false;
+        }
+        if self.step == self.steps() {
+            self.step = self.answer_steps();
+        }
+        for step in self.step..self.steps() {
+            self.advance(step, response);
+        }
+        self.step = self.steps();
+        true
+    }
+
+    /// A step of `prepare`.
+    fn piece(&mut self, step: usize, response: &mut Response) {
+        if step == 0 {
+            let [work, _] = &mut self.work;
+            work.re.fill(0.0);
+            work.im.fill(0.0);
+            for (i, [left, right]) in response.take(self.size).enumerate() {
+                (work.re[i], work.im[i]) = (left, right);
+            }
+        } else if step <= self.fft.steps() {
+            self.transform(step - 1);
+        } else {
+            // Twice the spectrum, here and in `split` of the input; and the inverse transform's size.
+            let scale = 1.0 / (8 * self.size) as f32;
+            let from = self.response.len();
+            self.response.resize(from + 2 * self.size, 0.0);
+            self.heard.resize(from + 2 * self.size, 0.0);
+            split(&self.work[0], &mut self.response[from..]);
+            self.response[from..].iter_mut().for_each(|x| *x *= scale);
+            self.ready += 1;
+        }
     }
 
     fn transform(&mut self, step: usize) {
@@ -154,7 +198,7 @@ impl Section {
         self.work.swap(0, 1);
     }
 
-    fn run(&mut self, input: [&[f32]; 2], out: [&mut [f32]; 2]) {
+    fn run(&mut self, input: [&[f32]; 2], out: [&mut [f32]; 2], response: &mut Response) {
         let (size, frames) = (self.size, input[0].len());
         let [out_left, out_right] = out;
         let slack = (self.first - size).min(size);
@@ -180,7 +224,7 @@ impl Section {
             }
             let due = (self.steps() * since).div_ceil(slack).min(self.steps());
             while self.step < due {
-                self.advance(self.step);
+                self.advance(self.step, response);
                 self.step += 1;
             }
         }
@@ -199,10 +243,12 @@ impl Section {
         self.step = 0;
     }
 
-    fn advance(&mut self, step: usize) {
+    fn advance(&mut self, step: usize, response: &mut Response) {
         let (size, transform, pieces) = (self.size, self.fft.steps(), self.pieces);
         let quiet = !self.loud.contains(&true);
-        if step < transform {
+        if step >= self.answer_steps() {
+            self.piece(step - self.answer_steps(), response);
+        } else if step < transform {
             if self.loud[self.newest] {
                 self.transform(step);
             }
@@ -223,7 +269,7 @@ impl Section {
             join(&self.sum, &mut self.work[0]);
         } else {
             self.transform(step - transform - pieces - 2);
-            if step + 1 == self.steps() {
+            if step + 1 == self.answer_steps() {
                 // The parts are swapped, see `join`. The first half is not a part of the answer.
                 self.next.re.copy_from_slice(&self.work[0].im[size..]);
                 self.next.im.copy_from_slice(&self.work[0].re[size..]);
@@ -283,6 +329,38 @@ fn multiply(a: &[f32], b: &[f32], sum: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::RATE;
+
+    #[test]
+    fn the_noise_is_normalized() {
+        let power: f64 = noise().flatten().map(|x| x as f64 * x as f64).sum();
+        let scale = 0.00125 * 44100.0 / RATE as f64 / (power / (2 * LENGTH) as f64).sqrt();
+        assert_eq!(SCALE, scale as f32);
+    }
+
+    /// All ready before the first sound, some of it in its pauses, or all of it only when it is due.
+    #[test]
+    fn it_sounds_the_same_whenever_it_was_got_ready() {
+        let sound = |rest: usize| {
+            let mut hall = Hall::new();
+            let mut out = vec![[0.0; 100]; 2];
+            while rest == 0 && hall.prepare() {}
+            let mut all = Vec::new();
+            for n in 0..3400 {
+                let input: [f32; 100] = std::array::from_fn(|i| if n < 3000 { (i * n % 97) as f32 / 97.0 - 0.5 } else { 0.0 });
+                let [left, right] = &mut out[..] else { unreachable!() };
+                hall.run(&input, &input, [left, right]);
+                all.extend(out.iter().flatten().map(|x| x.to_bits()));
+                if n % rest.max(1) == 0 {
+                    hall.prepare();
+                }
+            }
+            all
+        };
+        let ready = sound(0);
+        assert!(ready == sound(150));
+        assert!(ready == sound(usize::MAX));
+    }
 
     /// A hall that is wrong anywhere, late or early, is not this close to the definition.
     #[test]
