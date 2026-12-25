@@ -1,14 +1,11 @@
 //! What the parts of the screen are drawn with: rounded tiles, pressed buttons, icons and text.
 use violet::canvas::mix_w;
-use violet::{mix, rgb, Canvas, Color, Rect};
+use violet::{rgb, Canvas, Color, Rect};
 
 use super::icons::{Icon, Mask};
 use super::layout::{BLACK, SCREEN, WHITE};
 use super::motion::Dress;
 use super::text::{Style, Type};
-
-/// How much of a button under a finger is seen: the page's `opacity` for it.
-pub const THROUGH: f32 = 0.68;
 
 /// Coverage of a pixel whose centre is `away` outside an edge.
 pub fn inside(away: f32) -> f32 {
@@ -44,7 +41,7 @@ pub fn outline(c: &mut Canvas, r: Rect, radius: i32, width: i32, color: Color) {
 }
 
 /// The page's `inset 0 2px 4px` of a button under a finger.
-pub fn inner_shadow(c: &mut Canvas, r: Rect, radius: i32, color: Color) {
+pub fn inner_shadow(c: &mut Canvas, r: Rect, radius: i32) {
     let clip = r.intersect(c.clip());
     let edge = |x: i32, y: i32, down: f32| {
         let half = |a: i32, b: i32, at: f32| ((at - (a + b) as f32 / 2.0).abs() - (b - a) as f32 / 2.0) + radius as f32;
@@ -54,10 +51,10 @@ pub fn inner_shadow(c: &mut Canvas, r: Rect, radius: i32, color: Color) {
     let shade = |x: i32, y: i32| 0.133 * soft(edge(x, y, 4.0) / 4.0) * inside(edge(x, y, 0.0));
     for y in clip.y0..clip.y1 {
         for x in (clip.x0..r.x0 + radius).chain(r.x1 - radius..clip.x1) {
-            c.blend(x, y, color, shade(x, y));
+            c.blend(x, y, BLACK, shade(x, y));
         }
         // between the corners a row is all alike
-        c.blend_span_weight(y, r.x0 + radius, r.x1 - radius, color, (shade((r.x0 + r.x1) / 2, y) * 256.0) as u32);
+        c.blend_span_weight(y, r.x0 + radius, r.x1 - radius, BLACK, (shade((r.x0 + r.x1) / 2, y) * 256.0) as u32);
     }
 }
 
@@ -87,17 +84,12 @@ impl Brush {
         Brush { text: Type::new(), icons: Vec::new() }
     }
 
-    /// A button's tile on `behind`, let through and shadowed while pressed. Returns the colour
-    /// for what is drawn on it.
-    pub fn button(&self, c: &mut Canvas, r: Rect, radius: i32, dress: Dress, behind: Color, pressed: bool) -> Color {
-        if !pressed {
-            tile(c, r, radius, dress.ground, behind);
-            return dress.ink;
+    /// A button's tile, shadowed while pressed.
+    pub fn button(&self, c: &mut Canvas, r: Rect, radius: i32, ground: Color, pressed: bool) {
+        tile(c, r, radius, ground, WHITE);
+        if pressed {
+            inner_shadow(c, r, radius);
         }
-        let through = |color| mix(behind, color, THROUGH);
-        tile(c, r, radius, through(dress.ground), behind);
-        inner_shadow(c, r, radius, through(BLACK));
-        through(dress.ink)
     }
 
     /// An icon with its box's corner at (x, y).
@@ -112,8 +104,8 @@ impl Brush {
 
     /// A button of one word, its baseline `down` from its top.
     pub fn labelled(&mut self, c: &mut Canvas, r: Rect, radius: i32, label: (&str, Style, i32), dress: Dress, pressed: bool) {
-        let ink = self.button(c, r, radius, dress, WHITE, pressed);
+        self.button(c, r, radius, dress.ground, pressed);
         let (text, style, down) = label;
-        self.text.centred(c, text, (r.x0 + r.x1) as f32 / 2.0, r.y0 + down, style, ink);
+        self.text.centred(c, text, (r.x0 + r.x1) as f32 / 2.0, r.y0 + down, style, dress.ink);
     }
 }

@@ -46,11 +46,18 @@ impl Fingers {
                     first.slot = Some(slot);
                     return None;
                 }
+                // The low byte is how many are on the glass. A finger alone is the first one, unless
+                // the lift of another was never reported.
+                let alone = event.value & 0xff == 1;
+                if alone {
+                    *self = Fingers::default();
+                }
                 self.others |= bit;
-                Some((slot, Touch::Down))
+                Some((slot, if alone { Touch::Alone } else { Touch::Down }))
             }
             MT_MOVE | MT_UP => {
-                if let Some(first) = unnamed.filter(|_| self.others & bit == 0) {
+                let known = self.others & bit != 0;
+                if let Some(first) = unnamed.filter(|_| !known) {
                     first.slot = Some(slot);
                 }
                 let phase = if event.kind == MT_UP { Touch::Up } else { Touch::Move };
@@ -60,8 +67,11 @@ impl Fingers {
                 }
                 if phase == Touch::Up {
                     self.others &= !bit;
+                    return Some((slot, phase));
                 }
-                Some((slot, phase))
+                // One that lands as soon as the first lifts gets its slot, and the slot only moves.
+                self.others |= bit;
+                Some((slot, if known { phase } else { Touch::Down }))
             }
             _ => None,
         }
@@ -74,7 +84,7 @@ fn near(a: (i32, i32), b: (i32, i32)) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::Touch::{Down, Move, Up};
+    use super::Touch::{Alone, Down, Move, Up};
     use super::*;
 
     const FOOT: (i32, i32) = (100, 1500);
@@ -84,6 +94,10 @@ mod tests {
         let mut fingers = Fingers::default();
         events.iter().filter_map(|&(kind, code, (x, y))| fingers.follow(&Event { t_us: 0, kind, code, x, y, value: 0 })).collect()
     }
+
+    /// Two fingers rest: the first at the foot, the other on a pad.
+    const TWO: [(u16, u16, (i32, i32)); 3] = [(TOUCH_DOWN, 0, FOOT), (MT_DOWN, 0, FOOT), (MT_DOWN, 1, PAD)];
+    const TOP: (i32, i32) = (130, 1040);
 
     #[test]
     fn a_finger_reported_in_both_ways_is_one() {
@@ -120,5 +134,33 @@ mod tests {
         ];
         let told: Vec<_> = follow(&way).into_iter().filter(|&(finger, _)| finger != 0).collect();
         assert_eq!(told, [(FIRST, Down), (1, Down), (FIRST, Up), (1, Move), (1, Up), (FIRST, Down)]);
+    }
+
+    #[test]
+    fn a_finger_that_lands_as_the_first_one_lifts_comes_down() {
+        // the phone reads both at once: the slot is taken again, and it only moves
+        let landed = [(TOUCH_UP, 0, FOOT), (TOUCH_DOWN, 0, PAD), (MT_MOVE, 0, TOP), (MT_MOVE, 0, PAD), (MT_UP, 0, PAD)];
+        let told = follow(&[&TWO[..], &landed].concat());
+        assert_eq!(told, [(FIRST, Down), (1, Down), (FIRST, Up), (0, Down), (0, Move), (0, Up)]);
+        // and when the other one lifts between them
+        let after_both = [(TOUCH_UP, 0, FOOT), (TOUCH_DOWN, 0, PAD), (TOUCH_UP, 0, PAD), (TOUCH_DOWN, 0, TOP), (MT_MOVE, 0, TOP), (MT_UP, 1, PAD)];
+        let told = follow(&[&TWO[..], &after_both].concat());
+        assert_eq!(told, [(FIRST, Down), (1, Down), (FIRST, Up), (0, Down), (1, Up)]);
+    }
+
+    #[test]
+    fn a_finger_alone_on_the_glass_is_told_so() {
+        let mut fingers = Fingers::default();
+        let mut follow = |kind, code, value| fingers.follow(&Event { t_us: 0, kind, code, x: 100, y: 1500, value });
+        assert_eq!(follow(TOUCH_DOWN, 0, 0), Some((FIRST, Down)));
+        assert_eq!(follow(MT_DOWN, 0, 1), None);
+        // the high byte is how hard it presses
+        assert_eq!(follow(MT_DOWN, 1, 0x3002), Some((1, Down)));
+        assert_eq!(follow(TOUCH_UP, 0, 0), Some((FIRST, Up)));
+        // the second finger's lift is never reported
+        assert_eq!(follow(TOUCH_DOWN, 0, 0), None);
+        assert_eq!(follow(MT_DOWN, 0, 0x3001), Some((0, Alone)));
+        assert_eq!(follow(MT_UP, 0, 0), Some((0, Up)));
+        assert_eq!(follow(TOUCH_DOWN, 0, 0), Some((FIRST, Down)));
     }
 }

@@ -58,7 +58,7 @@ enum Page {
     Remove(Arc<Track>),
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum Turning {
     No,
     Yes,
@@ -84,7 +84,8 @@ pub struct Looper {
     awake: bool,
 
     held: Vec<Held>,
-    turning: Turning,
+    /// Of each dial.
+    turning: [Turning; 3],
 
     transport: Transport,
     /// The loop closes when the last pad is let go.
@@ -146,7 +147,7 @@ impl Looper {
             tail: 0.0,
             awake: false,
             held: Vec::new(),
-            turning: Turning::No,
+            turning: [Turning::No; 3],
             transport: Transport::Idle,
             finishing: false,
             committing: false,
@@ -176,8 +177,9 @@ impl Looper {
         self.now = sounds.now();
         match input {
             Input::Lift { finger } => self.release(sounds, finger),
-            Input::DialDone => {
-                if std::mem::replace(&mut self.turning, Turning::No) == Turning::Yes {
+            Input::DialDone { index } => {
+                let turning = self.turning.get_mut(usize::from(index));
+                if turning.is_some_and(|turning| std::mem::replace(turning, Turning::No) == Turning::Yes) {
                     self.paint();
                     self.save();
                 }
@@ -185,7 +187,7 @@ impl Looper {
             Input::Leave => {
                 self.page = Page::None;
                 self.settle(sounds);
-                self.turning = Turning::No;
+                self.turning = [Turning::No; 3];
             }
             _ if matches!(self.page, Page::None) => self.touch(sounds, input),
             // A sheet covers the instrument: a touch from before it was seen is not for a pad.
@@ -408,22 +410,21 @@ impl Looper {
         while let Some(pad) = self.held.first() {
             self.release(sounds, pad.finger);
         }
-        if self.turning == Turning::Yes {
-            self.turning = Turning::Cut;
+        for turning in self.turning.iter_mut().filter(|turning| **turning == Turning::Yes) {
+            *turning = Turning::Cut;
         }
     }
 
     fn dial(&mut self, sounds: &mut impl Sounds, index: u8, value: f32) {
-        if self.turning == Turning::Cut {
-            return;
+        match self.turning.get_mut(usize::from(index)) {
+            None | Some(Turning::Cut) => return,
+            Some(turning) => *turning = Turning::Yes,
         }
-        self.turning = Turning::Yes;
         let Sound { tone, space, reverb, .. } = &mut self.sound;
         let (label, max, dial) = match index {
             0 => ("Tone", 100, tone),
             1 => ("Space", 100, space),
-            2 => ("Reverb", 150, reverb),
-            _ => return,
+            _ => ("Reverb", 150, reverb),
         };
         let value = (5.0 * (value / 5.0 + 0.5).floor()).clamp(0.0, max as f32) as u8;
         if *dial == value {
@@ -826,7 +827,7 @@ impl Looper {
             (Some(layer), _) if self.taken > 0 => Some(format!("Layer {} · Rec", layer + 1)),
             (Some(_), _) | (None, Transport::Armed) => Some("Play a chord".into()),
             (None, Transport::Record) => Some(format!("Rec · {}s", tenths((now - self.origin).max(0.0)))),
-            (None, Transport::Play) if self.held.is_empty() && self.turning != Turning::Yes => {
+            (None, Transport::Play) if self.held.is_empty() && !self.turning.contains(&Turning::Yes) => {
                 self.lit(now).last().map(voice::name)
             }
             _ => None,

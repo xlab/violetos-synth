@@ -88,7 +88,7 @@ pub enum Input {
     /// A dial's new value while it is turned; the looper rounds to 5 and clamps.
     /// Also when a finger takes hold of it, with the value it has.
     Dial { index: u8, value: f32 },
-    DialDone,
+    DialDone { index: u8 },
     Voicing(u8),
     NextKey,
     NextPreset,

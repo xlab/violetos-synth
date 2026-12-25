@@ -29,11 +29,14 @@ pub const VOICINGS: Rect = Rect::new(24, 198, 312, 498);
 pub const SCREEN_GLASS: Rect = Rect::new(332, 198, 696, 498);
 /// The dials' centres.
 pub const DIALS: [(i32, i32); 3] = [(130, 612), (360, 612), (590, 612)];
-/// Everything from here down moves when the strip of layers comes.
-pub const DECK: Rect = Rect::new(0, 764, 720, 1542);
+/// Everything from here down moves when the strip of layers comes. It ends where the phone waits
+/// for a swipe home.
+pub const DECK: Rect = Rect::new(0, 764, 720, 1488);
 /// The strip and the gap under it, through which it comes up.
 pub const STRIP: Rect = Rect::new(18, DECK.y0, 702, DECK.y0 + 102);
 const TAB: i32 = 92;
+/// So close to something a finger still means it: the page's room at the screen's edges.
+const REACH: i32 = 18;
 
 /// The columns of three and of four in the page's width.
 const THIRDS: [(i32, i32); 3] = [(18, 240), (248, 472), (480, 702)];
@@ -73,7 +76,7 @@ pub const fn bank(i: usize, strip: bool) -> Rect {
 
 /// The pad of a scale degree: 4, 5 and 6 above 0 to 3.
 pub const fn pad(degree: usize, strip: bool) -> Rect {
-    let (top, middle, next) = if strip { (1026, 1230, 1238) } else { (924, 1168, 1176) };
+    let (top, middle, next) = if strip { (1026, 1208, 1216) } else { (924, 1146, 1154) };
     if degree >= 4 { column(THIRDS[degree - 4], top, middle) } else { column(QUARTERS[degree], next, DECK.y1) }
 }
 
@@ -125,27 +128,50 @@ pub fn tab_does(tab: Tab, view: &View) -> Option<Input> {
     }
 }
 
+/// What a finger can come down on.
+pub enum Target {
+    Pad(u8),
+    Dial(u8),
+    /// What the button does, if it does something now.
+    Button(Option<Input>),
+}
+
+/// What a finger that comes down at a point means: the nearest, as a browser finds it.
+pub fn target_at(x: i32, y: i32, view: &View) -> Option<(Rect, Target)> {
+    let strip = !view.layers.is_empty();
+    let pads = (0..7).map(|i| (pad(i as usize, strip), Target::Pad(i)));
+    let dials = (0..3).map(|i| (dial(i as usize), Target::Dial(i)));
+    let buttons = buttons(view).into_iter().map(|(at, does)| (at, Target::Button(does)));
+    let near = pads.chain(dials).chain(buttons).filter(|(at, _)| y < DECK.y1 && reaches(*at, x, y));
+    near.min_by_key(|(at, _)| away(*at, x, y))
+}
+
+/// Whether a finger at a point can still mean what is there.
+pub fn reaches(at: Rect, x: i32, y: i32) -> bool {
+    away(at, x, y) <= REACH * REACH
+}
+
+/// The square of a point's distance.
+fn away(at: Rect, x: i32, y: i32) -> i32 {
+    let (dx, dy) = (x - x.clamp(at.x0, at.x1 - 1), y - y.clamp(at.y0, at.y1 - 1));
+    dx * dx + dy * dy
+}
+
 /// The pad at a point.
 pub fn pad_at(x: i32, y: i32, view: &View) -> Option<u8> {
     let strip = !view.layers.is_empty();
     (0..7).find(|&i| pad(i as usize, strip).contains(x, y))
 }
 
-pub fn dial_at(x: i32, y: i32) -> Option<u8> {
-    (0..3).find(|&i| dial(i as usize).contains(x, y))
-}
-
-/// The button of the instrument at a point and what it does.
-pub fn button_at(x: i32, y: i32, view: &View) -> Option<(Rect, Input)> {
+/// The buttons of the instrument and what each does now.
+fn buttons(view: &View) -> Vec<(Rect, Option<Input>)> {
     let has_strip = !view.layers.is_empty();
-    let mut buttons = vec![(NEW, Input::New), (FOLDER, Input::Library)];
-    if view.can_save {
-        buttons.push((SAVE, Input::Save));
-    }
-    buttons.extend((0..3).map(|i| (voicing(i), Input::Voicing(i as u8))));
-    buttons.extend([Input::Loop, Input::NextKey, Input::NextPreset, Input::NextMode].into_iter().enumerate().map(|(i, does)| (bank(i, has_strip), does)));
-    buttons.extend(strip(view).into_iter().filter_map(|(at, tab)| Some((at, tab_does(tab, view)?))));
-    buttons.into_iter().find(|(at, _)| at.contains(x, y))
+    let mut buttons = vec![(NEW, Some(Input::New)), (FOLDER, Some(Input::Library)), (SAVE, view.can_save.then_some(Input::Save))];
+    buttons.extend((0..3).map(|i| (voicing(i), Some(Input::Voicing(i as u8)))));
+    let bank_does = [Input::Loop, Input::NextKey, Input::NextPreset, Input::NextMode];
+    buttons.extend(bank_does.into_iter().enumerate().map(|(i, does)| (bank(i, has_strip), Some(does))));
+    buttons.extend(strip(view).into_iter().map(|(at, tab)| (at, tab_does(tab, view))));
+    buttons
 }
 
 /// The icon of the loop's button and whether it is filled.

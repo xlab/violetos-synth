@@ -260,7 +260,7 @@ fn the_glass_says_what_happens() {
     is(&rig, "Tone 60", "Soft keys · Chord");
     rig.send(Input::Dial { index: 0, value: 999.0 });
     is(&rig, "Tone 100", "Soft keys · Chord");
-    rig.send(Input::DialDone);
+    rig.send(Input::DialDone { index: 0 });
     is(&rig, "C", "Soft keys · Chord");
     rig.send(Input::Save);
     rig.send(Input::ConfirmSave);
@@ -282,10 +282,17 @@ fn a_dial_that_was_cut_off_does_nothing() {
     rig.send(Input::NextMode);
     rig.looper.take_saves();
     rig.send(Input::Dial { index: 1, value: 90.0 });
-    rig.send(Input::DialDone);
+    // another one can be turned while the finger stays there
+    rig.send(Input::Dial { index: 0, value: 55.0 });
+    rig.send(Input::Dial { index: 0, value: 70.0 });
+    rig.send(Input::DialDone { index: 0 });
+    let saved = rig.looper.take_saves().sound.map(|s| (s.tone, s.space));
+    assert_eq!(saved, Some((70, 50)));
+    rig.send(Input::Dial { index: 1, value: 90.0 });
+    rig.send(Input::DialDone { index: 1 });
     assert_eq!((rig.view().sound.space, rig.looper.take_saves().sound), (50, None));
     rig.send(Input::Dial { index: 1, value: 90.0 });
-    rig.send(Input::DialDone);
+    rig.send(Input::DialDone { index: 1 });
     assert_eq!(rig.looper.take_saves().sound.map(|s| s.space), Some(90));
 }
 

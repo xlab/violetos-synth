@@ -18,8 +18,8 @@ mod scope;
 mod sheets;
 mod text;
 
-use instrument::{Held, Instrument};
-use layout::SCREEN;
+use instrument::Instrument;
+use layout::{Target, SCREEN};
 use paint::Brush;
 use sheets::{Grip, Panel};
 
@@ -27,6 +27,8 @@ use sheets::{Grip, Panel};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Touch {
     Down,
+    /// It came down, and no other finger is on the glass.
+    Alone,
     Move,
     Up,
     /// The system took it away: it lifts, and presses nothing.
@@ -83,14 +85,17 @@ impl Ui {
     }
 
     pub fn touch(&mut self, finger: u8, phase: Touch, x: i32, y: i32, view: &View, now: f64, out: &mut Vec<Input>) {
-        if phase == Touch::Down && self.holds.get(finger as usize).is_some_and(Option::is_some) {
-            // its lift was lost
-            self.touch(finger, Touch::Cancel, x, y, view, now, out);
-        }
+        // what still holds something then has lost its lift
+        let lost = match phase {
+            Touch::Down => finger..finger + 1,
+            Touch::Alone => 0..FINGERS as u8,
+            _ => 0..0,
+        };
+        lost.for_each(|finger| self.touch(finger, Touch::Cancel, x, y, view, now, out));
         out.append(&mut self.late);
-        self.follow(view, now);
+        self.follow(view);
         let Some(hold) = self.holds.get_mut(finger as usize) else { return };
-        if phase == Touch::Down {
+        if matches!(phase, Touch::Down | Touch::Alone) {
             *hold = match &mut self.panel {
                 Some(panel) => panel.down(x, y, (Instant::now(), now), out).map(Hold::Sheet),
                 None => press(finger, x, y, view, out),
@@ -108,12 +113,12 @@ impl Ui {
                 }
             }
             Some(Hold::Pad(_)) => out.push(Input::Lift { finger }),
-            Some(Hold::Dial { .. }) if lifted => out.push(Input::DialDone),
+            Some(Hold::Dial { index, .. }) if lifted => out.push(Input::DialDone { index: *index }),
             Some(Hold::Dial { index, from, value }) if self.panel.is_none() => {
                 out.push(Input::Dial { index: *index, value: *value as f32 + (*from - y) as f32 * DIAL_PIXEL });
             }
             Some(Hold::Button { at, does, on }) => {
-                *on = at.contains(x, y);
+                *on = layout::reaches(*at, x, y);
                 if phase == Touch::Up && *on && self.panel.is_none() {
                     out.push(does.clone());
                 }
@@ -144,20 +149,17 @@ impl Ui {
 
     /// Draws what changed since the last call and returns the rows to present.
     pub fn draw(&mut self, c: &mut Canvas, view: &View, wave: &[f32; 2048], now: f64) -> Option<Rect> {
-        self.follow(view, now);
+        self.follow(view);
         if self.instrument.begun && !std::mem::replace(&mut self.ready, true) && !self.covered {
             // the keyboard's font takes a third of a second to read: now, not when a track is saved
             sheets::warm(&mut self.stage);
         }
-        let mut held = Held::default();
-        for hold in self.holds.iter().flatten() {
-            match hold {
-                Hold::Button { does, on: true, .. } => held.buttons.push(does.clone()),
-                Hold::Sheet(grip) => held.buttons.extend(grip.presses()),
-                Hold::Dial { index, .. } => held.dials[*index as usize] = true,
-                _ => {}
-            }
-        }
+        let presses = |hold: &Hold| match hold {
+            Hold::Button { does, on: true, .. } => Some(does.clone()),
+            Hold::Sheet(grip) => grip.presses(),
+            _ => None,
+        };
+        let held: Vec<Input> = self.holds.iter().flatten().filter_map(presses).collect();
         let mut changed = Vec::new();
         let stage = if self.covered { &mut self.stage } else { &mut *c };
         self.instrument.draw(stage, &mut self.brush, view, &held, wave, now, &mut changed);
@@ -174,7 +176,7 @@ impl Ui {
                     changed.push(SCREEN);
                 }
                 panel.step(Instant::now(), &mut self.late);
-                let top = panel.top(now);
+                let top = panel.top();
                 changed.retain_mut(|r| {
                     let whole = *r;
                     r.y1 = r.y1.min(top + sheets::CORNER);
@@ -182,7 +184,7 @@ impl Ui {
                     whole.y0 < r.y1
                 });
                 let behind = changed.iter().any(|r| r.y1 > top);
-                changed.push(panel.draw(c, &self.stage, &mut self.brush, held.buttons, behind, now));
+                changed.push(panel.draw(c, &self.stage, &mut self.brush, held, behind));
             }
         }
         changed.into_iter().reduce(|a, b| a.union(b)).map(|r| r.intersect(SCREEN)).filter(|r| !r.is_empty())
@@ -190,7 +192,7 @@ impl Ui {
 
     /// Whether the next frame will differ with no new view and no touch.
     pub fn animating(&self, view: &View, now: f64) -> bool {
-        !self.ready || self.instrument.moving(view, now) || self.panel.as_ref().is_some_and(|panel| panel.moving(now))
+        !self.ready || self.instrument.moving(view, now) || self.panel.as_ref().is_some_and(Panel::moving)
     }
 
     /// The next `draw` paints everything.
@@ -202,11 +204,11 @@ impl Ui {
     }
 
     /// Opens, changes and closes the sheet as the view says.
-    fn follow(&mut self, view: &View, now: f64) {
+    fn follow(&mut self, view: &View) {
         let kind = std::mem::discriminant::<Sheet>;
         match &mut self.panel {
             None if view.sheet == Sheet::None => return,
-            None => self.panel = Some(Panel::new(view.sheet.clone(), now)),
+            None => self.panel = Some(Panel::new(view.sheet.clone())),
             Some(panel) if panel.shows == view.sheet => return,
             Some(panel) => {
                 let same = kind(&panel.shows) == kind(&view.sheet);
@@ -229,21 +231,23 @@ impl Ui {
 
 /// A finger comes down on the instrument: pads sound at once, buttons wait until it lifts.
 fn press(finger: u8, x: i32, y: i32, view: &View, out: &mut Vec<Input>) -> Option<Hold> {
-    if let Some(pad) = layout::pad_at(x, y, view) {
-        out.push(Input::Press { finger, pad });
-        return Some(Hold::Pad(pad));
-    }
-    if let Some(index) = layout::dial_at(x, y) {
-        let value = [view.sound.tone, view.sound.space, view.sound.reverb][index as usize];
-        out.push(Input::Dial { index, value: value as f32 });
-        return Some(Hold::Dial { index, from: y, value });
-    }
-    layout::button_at(x, y, view).map(|(at, does)| Hold::Button { at, does, on: true })
+    Some(match layout::target_at(x, y, view)? {
+        (_, Target::Pad(pad)) => {
+            out.push(Input::Press { finger, pad });
+            Hold::Pad(pad)
+        }
+        (_, Target::Dial(index)) => {
+            let value = [view.sound.tone, view.sound.space, view.sound.reverb][index as usize];
+            out.push(Input::Dial { index, value: value as f32 });
+            Hold::Dial { index, from: y, value }
+        }
+        (at, Target::Button(does)) => Hold::Button { at, does: does?, on: true },
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Touch::{Cancel, Down, Move, Up};
+    use super::Touch::{Alone, Cancel, Down, Move, Up};
     use super::*;
     use crate::types::{Layer, Row, Sound, Transport};
     use std::time::Duration;
@@ -324,8 +328,36 @@ mod tests {
         // 25 px of the page up is 22 more, wherever else the finger goes
         assert_eq!(go(&mut ui, &view, 0, &[(Move, (500, TONE.1 - 50))]), [Input::Dial { index: 0, value: 72.0 }]);
         assert_eq!(go(&mut ui, &view, 2, &[(Move, (590, REVERB.1 + 100))]), [Input::Dial { index: 2, value: 56.0 }]);
-        assert_eq!(go(&mut ui, &view, 0, &[(Up, PAD_C)]), [Input::DialDone]);
+        assert_eq!(go(&mut ui, &view, 0, &[(Up, PAD_C)]), [Input::DialDone { index: 0 }]);
         assert_eq!(go(&mut ui, &view, 1, &[(Move, TONE), (Up, TONE)]), [Input::Lift { finger: 1 }]);
+    }
+
+    #[test]
+    fn between_two_a_finger_means_the_nearest() {
+        let (mut ui, view) = (Ui::new(), view());
+        for (at, pad, next) in [((186, 1360), 0, 1), ((189, 1360), 1, 0), ((300, 1148), 5, 1), ((300, 1151), 1, 5), ((2, 1000), 4, 5), ((719, 1487), 3, 6)] {
+            let on = layout::pad(next, false);
+            let slid = go(&mut ui, &view, 0, &[(Down, at), (Move, (on.x0 + 80, on.y0 + 80)), (Up, at)]);
+            assert_eq!(slid, [Input::Press { finger: 0, pad }, Input::Glide { finger: 0, pad: next as u8 }, Input::Lift { finger: 0 }], "{at:?}");
+        }
+        assert_eq!(tap(&mut ui, &view, (360, 840)), [Input::NextPreset]);
+        assert_eq!(tap(&mut ui, &view, (532, 840)), [Input::NextPreset]);
+        assert_eq!(tap(&mut ui, &view, (535, 840)), [Input::NextMode]);
+        assert_eq!(tap(&mut ui, &view, (450, 920)), [Input::Press { finger: 0, pad: 5 }, Input::Lift { finger: 0 }]);
+        assert_eq!(tap(&mut ui, &view, (243, 612))[0], Input::Dial { index: 0, value: 55.0 });
+        // what does nothing now gives its finger to no other, and where a swipe home begins nothing plays
+        assert_eq!(tap(&mut ui, &view, (577, 120)), []);
+        assert_eq!(tap(&mut ui, &view, (100, layout::DECK.y1)), []);
+    }
+
+    #[test]
+    fn a_finger_alone_lets_go_of_what_lost_its_lift() {
+        let (mut ui, view) = (Ui::new(), view());
+        go(&mut ui, &view, 1, &[(Down, PAD_G)]);
+        go(&mut ui, &view, 2, &[(Down, KEY)]);
+        assert_eq!(go(&mut ui, &view, 0, &[(Alone, PAD_C)]), [Input::Lift { finger: 1 }, Input::Press { finger: 0, pad: 0 }]);
+        assert_eq!(go(&mut ui, &view, 2, &[(Up, KEY)]), []);
+        assert_eq!(go(&mut ui, &view, 0, &[(Move, PAD_D)]), [Input::Glide { finger: 0, pad: 1 }]);
     }
 
     #[test]
@@ -352,7 +384,7 @@ mod tests {
         assert_eq!(tap(&mut ui, &view, (300, 800)), []);
         assert_eq!(tap(&mut ui, &view, (600, 800)), [Input::FinishLayer]);
         assert_eq!(tap(&mut ui, &view, (100, 950)), [Input::Loop]);
-        assert_eq!(go(&mut ui, &view, 0, &[(Down, (100, 1220))]), [Input::Press { finger: 0, pad: 4 }]);
+        assert_eq!(go(&mut ui, &view, 0, &[(Down, (100, 1200))]), [Input::Press { finger: 0, pad: 4 }]);
     }
 
     #[test]
@@ -360,7 +392,7 @@ mod tests {
         let (mut ui, view) = (Ui::new(), view());
         assert_eq!(go(&mut ui, &view, 0, &[(Down, PAD_C), (Cancel, PAD_D)]), [Input::Press { finger: 0, pad: 0 }, Input::Lift { finger: 0 }]);
         assert_eq!(go(&mut ui, &view, 0, &[(Down, KEY), (Cancel, KEY)]), []);
-        assert_eq!(go(&mut ui, &view, 0, &[(Down, TONE), (Cancel, TONE)]), [Input::Dial { index: 0, value: 55.0 }, Input::DialDone]);
+        assert_eq!(go(&mut ui, &view, 0, &[(Down, TONE), (Cancel, TONE)]), [Input::Dial { index: 0, value: 55.0 }, Input::DialDone { index: 0 }]);
         // nor does a second touch without a lift leave a pad sounding
         let twice = go(&mut ui, &view, 0, &[(Down, PAD_C), (Down, PAD_D)]);
         assert_eq!(twice, [Input::Press { finger: 0, pad: 0 }, Input::Lift { finger: 0 }, Input::Press { finger: 0, pad: 1 }]);
@@ -378,6 +410,18 @@ mod tests {
         assert_eq!(tap(&mut ui, &open, (658, 1238)), [Input::CloseSheet]);
         assert_eq!(tap(&mut ui, &open, (200, 1238)), []);
         assert_eq!(tap(&mut ui, &view(), KEY), [Input::NextKey]);
+    }
+
+    #[test]
+    fn a_sheet_can_be_tapped_as_soon_as_it_opens() {
+        let rows = (0..6).map(|i| Row { name: format!("Track {i}"), line: String::new(), can_stack: false }).collect();
+        let naming = Sheet::Name { name: "Track 01".into(), status: "", can_save: true, button: "Save track" };
+        for (sheet, at, does) in [(Sheet::Library(rows), (200, 950), Input::LoadTrack(1)), (naming, (360, 1060), Input::ConfirmSave)] {
+            let (mut ui, mut c, open) = (Ui::new(), Canvas::new(720, 1600), View { sheet, ..view() });
+            ui.draw(&mut c, &view(), &[0.0; 2048], 9.0);
+            ui.draw(&mut c, &open, &[0.0; 2048], 10.0);
+            assert_eq!(tap(&mut ui, &open, at), [does]);
+        }
     }
 
     #[test]
@@ -434,6 +478,22 @@ mod tests {
 
     /// Each change drawn over the last must leave what a fresh drawing gives.
     #[test]
+    fn what_a_finger_holds_keeps_its_colours() {
+        let (mut ui, mut c, view, mut now) = (Ui::new(), Canvas::new(720, 1600), View { can_save: true, ..view() }, 1.0);
+        settle(&mut ui, &mut c, &view, &mut now);
+        let before = c.px.to_vec();
+        for at in [KEY, TONE, (60, 120), (640, 120), (160, 350)] {
+            go(&mut ui, &view, 0, &[(Down, at)]);
+            settle(&mut ui, &mut c, &view, &mut now);
+            // a shadow falls on a button: nothing of it gets lighter
+            let lighter = |(now, old): (&u32, &u32)| now.to_le_bytes().iter().zip(old.to_le_bytes()).any(|(now, old)| *now > old);
+            assert_eq!(c.px.iter().zip(&before).position(lighter), None, "a finger at {at:?}");
+            go(&mut ui, &view, 0, &[(Cancel, at)]);
+        }
+    }
+
+    /// Each change drawn over the last must leave what a fresh drawing gives.
+    #[test]
     fn what_is_drawn_in_parts_is_the_whole() {
         let base = view();
         let layers = vec![Layer { on: true, recording: false }, Layer { on: false, recording: false }];
@@ -465,10 +525,22 @@ mod tests {
     }
 
     #[test]
+    fn a_text_on_the_glass_leaves_its_corners_round() {
+        let (mut ui, mut c, glass) = (Ui::new(), Canvas::new(720, 1600), layout::SCREEN_GLASS);
+        settle(&mut ui, &mut c, &view(), &mut 1.0);
+        let at = |x: i32, y: i32| c.px[(y * 720 + x) as usize];
+        // the texts begin 30 px from the edge
+        for (x, y) in (0..30).flat_map(|x| (0..46).map(move |y| (x, y))) {
+            let corners = [at(glass.x0 + x, glass.y0 + y), at(glass.x1 - 1 - x, glass.y0 + y), at(glass.x0 + x, glass.y1 - 1 - y), at(glass.x1 - 1 - x, glass.y1 - 1 - y)];
+            assert_eq!(corners, [corners[0]; 4], "{x} and {y} from the edges");
+        }
+    }
+
+    #[test]
     fn what_a_finger_presses_is_drawn_and_drawn_back() {
         let naming = Sheet::Name { name: "Track 01".into(), status: "", can_save: true, button: "Save track" };
         let (mut ui, mut c, mut now) = (Ui::new(), Canvas::new(720, 1600), 1.0);
-        for (sheet, places) in [(Sheet::None, [KEY, TONE, (60, 120), (160, 350)]), (naming, [(42, 1218), (460, 1218), (360, 1060), (658, 810)])] {
+        for (sheet, places) in [(Sheet::None, [KEY, (520, 120), (60, 120), (160, 350)]), (naming, [(42, 1218), (460, 1218), (360, 1060), (658, 810)])] {
             let view = View { sheet, ..view() };
             settle(&mut ui, &mut c, &view, &mut now);
             let before = c.px.to_vec();

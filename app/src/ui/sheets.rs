@@ -3,19 +3,17 @@ use std::time::Instant;
 
 use violet::device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
 use violet::faceplate::scroll::Scroller;
-use violet::keyboard::{Key, Keyboard, TRAY_CORNER};
+use violet::keyboard::{Key, Keyboard, TOP, TRAY_CORNER};
 use violet::{mix, rgb, Canvas, Color, Fonts, Rect};
 
 use super::field::Field;
 use super::layout::{LAYER, PRIMARY, SCREEN, TILE, WHITE};
-use super::motion::{Curve, Dress, Glide};
+use super::motion::Dress;
 use super::paint::{backdrop, home_bar, outline, tile, Brush};
 use super::text::{style, Style, Type};
 use super::Touch;
 use crate::types::{Input, Row, Sheet};
 
-/// `sy-enter`
-const ENTER: (f64, Curve) = (0.32, Curve(0.2, 0.87, 0.28, 1.0));
 const RADIUS: i32 = 42;
 pub const CORNER: i32 = 56;
 /// The title and the cross above what a sheet holds, and the page's room at its foot.
@@ -61,7 +59,6 @@ impl Grip {
 
 pub struct Panel {
     pub shows: Sheet,
-    slide: Glide,
     list: Scroller,
     field: Field,
     keyboard: Keyboard,
@@ -85,12 +82,9 @@ pub fn warm(c: &mut Canvas) {
 }
 
 impl Panel {
-    pub fn new(shows: Sheet, now: f64) -> Panel {
-        let mut slide = Glide::new(1.0, ENTER.0, ENTER.1);
-        slide.aim(0.0, now);
+    pub fn new(shows: Sheet) -> Panel {
         let mut panel = Panel {
             shows: Sheet::None,
-            slide,
             list: Scroller::new(0.0, 0.0),
             field: Field::new(""),
             keyboard: keyboard(),
@@ -154,18 +148,17 @@ impl Panel {
         (self.keyboard.top() * 2.0) as i32
     }
 
-    /// The sheet's top edge at rest.
+    /// The sheet's top edge now: it comes up with the keyboard.
+    pub fn top(&self) -> i32 {
+        (if self.typing() { self.keys_top() } else { SCREEN.y1 }) - self.height()
+    }
+
+    /// The sheet's top edge at rest. A finger means what comes to rest where it is.
     fn rest(&self) -> i32 {
-        if self.typing() { self.keys_top() - self.height() } else { SCREEN.y1 - self.height() }
+        (if self.typing() { TOP } else { SCREEN.y1 }) - self.height()
     }
 
-    /// The sheet's top edge now.
-    pub fn top(&self, now: f64) -> i32 {
-        let rest = self.rest();
-        rest + ((SCREEN.y1 - rest) as f32 * self.slide.at(now)).round() as i32
-    }
-
-    /// Where its content is seen, at rest.
+    /// Where a list is seen.
     fn view(&self) -> Rect {
         let top = self.rest();
         Rect::new(18, top + HEAD, 702, top + self.height() - FOOT)
@@ -176,12 +169,13 @@ impl Panel {
         (self.list.shown() * 2.0) as i32
     }
 
-    pub fn moving(&self, now: f64) -> bool {
-        self.slide.moving(now) || self.list.moving() || self.keyboard.moving() || self.keyboard.next_tick().is_some()
+    pub fn moving(&self) -> bool {
+        self.list.moving() || self.keyboard.moving() || self.keyboard.next_tick().is_some()
     }
 
-    /// What can be tapped while the sheet's top is at `top`.
-    fn buttons(&self, top: i32) -> Vec<(Rect, Input)> {
+    /// What can be tapped.
+    fn buttons(&self) -> Vec<(Rect, Input)> {
+        let top = self.rest();
         let wide = |row: i32| Rect::new(18, top + HEAD + row, 702, top + HEAD + row + KEY);
         let mut buttons = vec![(Rect::new(614, top + 28, 702, top + 116), Input::CloseSheet)];
         match &self.shows {
@@ -189,7 +183,7 @@ impl Panel {
             Sheet::Name { can_save: true, .. } => buttons.push((wide(self.content() - KEY), Input::ConfirmSave)),
             Sheet::Remove { .. } => buttons.extend([(wide(114), Input::Remove), (wide(242), Input::Library)]),
             Sheet::Library(rows) => {
-                let view = self.view().offset(0, top - self.rest());
+                let view = self.view();
                 for (i, row) in rows.iter().enumerate() {
                     let [track, stack, remove] = columns(row, view.y0 - self.place() + i as i32 * STEP);
                     let does = [(track, Input::LoadTrack(i)), (stack, Input::StackTrack(i)), (remove, Input::AskRemove(i))];
@@ -203,15 +197,14 @@ impl Panel {
 
     /// A finger comes down. The grip says what it holds.
     pub fn down(&mut self, x: i32, y: i32, at: (Instant, f64), out: &mut Vec<Input>) -> Option<Grip> {
-        let top = self.top(at.1);
-        if self.typing() && y >= self.keys_top() {
+        if self.typing() && y >= TOP {
             self.keys(TOUCH_DOWN, x, y, out);
             return Some(Grip::Keys);
         }
-        if y < top {
+        if y < self.rest() {
             return Some(Grip::Backdrop);
         }
-        let button = self.buttons(top).into_iter().find(|(at, _)| at.contains(x, y));
+        let button = self.buttons().into_iter().find(|(at, _)| at.contains(x, y));
         if matches!(self.shows, Sheet::Library(_)) && self.view().contains(x, y) {
             let caught = self.list.down(y as f32 / 2.0, stamp(at.1), at.0);
             return Some(Grip::List { from: y, tap: button.filter(|_| !caught) });
@@ -219,13 +212,13 @@ impl Panel {
         if let Some((at, does)) = button {
             return Some(Grip::Button { at, does, on: true });
         }
-        (self.typing() && input(top).contains(x, y)).then_some(Grip::Field)
+        (self.typing() && input(self.rest()).contains(x, y)).then_some(Grip::Field)
     }
 
     /// The finger that holds `grip` moves, lifts, or is taken away.
     pub fn follow(&mut self, grip: &mut Grip, phase: Touch, (x, y): (i32, i32), at: (Instant, f64), text: &mut Type, out: &mut Vec<Input>) {
         match grip {
-            Grip::Backdrop if phase == Touch::Up && y < self.top(at.1) => out.push(Input::CloseSheet),
+            Grip::Backdrop if phase == Touch::Up && y < self.rest() => out.push(Input::CloseSheet),
             Grip::Button { at, does, on } => {
                 *on = at.contains(x, y);
                 if phase == Touch::Up && *on {
@@ -303,8 +296,8 @@ impl Panel {
 
     /// Draws what changed over the darkened `stage` and returns where. `behind`: what is behind
     /// the round corners has changed.
-    pub fn draw(&mut self, c: &mut Canvas, stage: &Canvas, brush: &mut Brush, pressed: Vec<Input>, behind: bool, now: f64) -> Rect {
-        let (top, edge) = (self.top(now), self.edge);
+    pub fn draw(&mut self, c: &mut Canvas, stage: &Canvas, brush: &mut Brush, pressed: Vec<Input>, behind: bool) -> Rect {
+        let (top, edge) = (self.top(), self.edge);
         let new = (pressed, self.place());
         let mut changed = Rect::new(0, 0, 0, 0);
         if top != edge || self.drawn.as_ref() != Some(&new) {
@@ -380,7 +373,7 @@ impl Panel {
             Sheet::Library(rows) => self.rows(c, brush, rows, from, pressed),
             Sheet::None => {}
         }
-        if !self.typing() && top == self.rest() {
+        if !self.typing() {
             home_bar(c);
         }
     }
@@ -395,10 +388,10 @@ impl Panel {
             if !track.touches(c.clip()) {
                 continue;
             }
-            let ink = brush.button(c, track, RADIUS, PLAIN_KEY, WHITE, held(Input::LoadTrack(i)));
+            brush.button(c, track, RADIUS, PLAIN_KEY.ground, held(Input::LoadTrack(i)));
             let room = (track.width() - 80) as f32;
             let name = brush.text.fit(&row.name, room, NAME);
-            brush.text.draw(c, &name, 58.0, y + 50, NAME, ink);
+            brush.text.draw(c, &name, 58.0, y + 50, NAME, PLAIN_KEY.ink);
             let line = brush.text.fit(&row.line, room, SMALL);
             brush.text.draw(c, &line, 58.0, y + 94, SMALL, rgb(0x64, 0x64, 0x64));
             if row.can_stack {

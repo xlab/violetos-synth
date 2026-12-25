@@ -2,11 +2,11 @@
 //! look different.
 use violet::{mix, rgb, Canvas, Color, Rect};
 
-use super::dial::{Face, Look, RING};
+use super::dial::Face;
 use super::icons::{self, Icon};
 use super::layout::{self, *};
 use super::motion::{Curve, Dress, Fade, Glide, EASE_OUT};
-use super::paint::{home_bar, inner_shadow, outline, tile, Brush, THROUGH};
+use super::paint::{home_bar, inner_shadow, outline, tile, Brush};
 use super::scope::Scope;
 use super::text::{style, Style};
 use crate::types::{Input, Transport, View};
@@ -27,8 +27,8 @@ const DIAL: Style = style(28);
 const PAD: Style = style(38);
 
 /// Where the texts on the glass stand, inside its round corners.
-const LARGE_AREA: Rect = Rect::new(350, 212, 684, 302);
-const SMALL_AREA: Rect = Rect::new(350, 428, 684, 480);
+const LARGE_AREA: Rect = Rect::new(350, 212, 678, 302);
+const SMALL_AREA: Rect = Rect::new(350, 428, 678, 480);
 const CYCLE_BAR: i32 = 12;
 
 const PLAIN: Dress = Dress { ground: TILE, ink: INK };
@@ -40,14 +40,6 @@ const SAVE_KEY: usize = 2;
 const BANK: usize = 3;
 const PADS: usize = 7;
 const KEYS: usize = 14;
-
-/// What is under a finger.
-#[derive(Default)]
-pub struct Held {
-    /// What the buttons do.
-    pub buttons: Vec<Input>,
-    pub dials: [bool; 3],
-}
 
 /// A button as it is drawn.
 #[derive(Clone, PartialEq)]
@@ -101,7 +93,8 @@ pub struct Instrument {
     voicings: Option<Voicings>,
     text: String,
     small: String,
-    dials: [Look; 3],
+    /// The angles of the dials' pointers.
+    dials: [f32; 3],
     cycle: i32,
 }
 
@@ -123,7 +116,7 @@ impl Instrument {
             voicings: None,
             text: String::new(),
             small: String::new(),
-            dials: [Look { degrees: 0.0, held: false }; 3],
+            dials: [0.0; 3],
             cycle: 0,
         }
     }
@@ -143,10 +136,8 @@ impl Instrument {
             || self.fades.iter().chain(&self.names).any(|fade| fade.moving(now))
     }
 
-    /// Draws what changed and adds its place to `changed`.
-    pub fn draw(&mut self, c: &mut Canvas, brush: &mut Brush, view: &View, held: &Held, wave: &[f32; 2048], now: f64, changed: &mut Vec<Rect>) {
-        let dials = held.dials;
-        let held = &held.buttons[..];
+    /// Draws what changed and adds its place to `changed`. `held`: what the buttons under fingers do.
+    pub fn draw(&mut self, c: &mut Canvas, brush: &mut Brush, view: &View, held: &[Input], wave: &[f32; 2048], now: f64, changed: &mut Vec<Rect>) {
         self.aim(view, held, now);
         let has_strip = !view.layers.is_empty();
         let whole = std::mem::take(&mut self.whole);
@@ -174,14 +165,14 @@ impl Instrument {
         self.draw_strip(c, brush, view, held, now, changed);
         self.draw_voicings(c, brush, view, held, now, changed);
         self.draw_texts(c, brush, view, changed);
-        for (i, held) in dials.into_iter().enumerate() {
-            let (old, look) = (self.dials[i], Look { degrees: self.turns[i].at(now), held });
-            if whole || look.held != old.held {
-                changed.push(self.draw_dial(c, brush, i, look));
-            } else if look != old {
-                changed.push(self.face.turn(c, layout::DIALS[i], old.degrees, look));
+        for i in 0..3 {
+            let degrees = self.turns[i].at(now);
+            let old = std::mem::replace(&mut self.dials[i], degrees);
+            if whole {
+                self.draw_dial(c, brush, i, degrees);
+            } else if degrees != old {
+                changed.push(self.face.turn(c, layout::DIALS[i], old, degrees));
             }
-            self.dials[i] = look;
         }
         changed.extend(self.scope.draw(c, view.sounding.then_some(wave), now));
     }
@@ -226,14 +217,9 @@ impl Instrument {
     }
 
     /// A dial and its name.
-    fn draw_dial(&self, c: &mut Canvas, brush: &mut Brush, i: usize, look: Look) -> Rect {
-        let (x, y) = layout::DIALS[i];
-        let area = Rect::new(x - RING, y - RING, x + RING, 738);
-        c.fill(Rect { y0: y + RING, ..area }, WHITE);
-        self.face.draw(c, (x, y), look);
-        let ink = if look.held { mix(WHITE, INK, THROUGH) } else { INK };
-        brush.text.centred(c, ["Tone", "Space", "Reverb"][i], 129.3 + 230.7 * i as f32, 724, DIAL, ink);
-        area
+    fn draw_dial(&self, c: &mut Canvas, brush: &mut Brush, i: usize, degrees: f32) {
+        self.face.draw(c, layout::DIALS[i], degrees);
+        brush.text.centred(c, ["Tone", "Space", "Reverb"][i], 129.3 + 230.7 * i as f32, 724, DIAL, INK);
     }
 
     fn buttons(&self, view: &View, held: &[Input], now: f64) -> [Key; KEYS] {
@@ -319,12 +305,9 @@ impl Instrument {
         tile(c, VOICINGS, 46, TILE, WHITE);
         c.round_rect(voicing(0).offset(0, look.pill), 40.0, PILL);
         for i in 0..3 {
-            let at = voicing(i);
-            let mut ink = look.inks[i];
+            let (at, ink) = (voicing(i), look.inks[i]);
             if look.pressed[i] {
-                let behind = if i == view.sound.color as usize { PILL } else { TILE };
-                ink = mix(behind, ink, THROUGH);
-                inner_shadow(c, at, 40, mix(behind, BLACK, THROUGH));
+                inner_shadow(c, at, 40);
             }
             let icon = Icon { path: voicing_icon(i, look.melodic), scale: 29.0 / 15.0, stroke: 2.8, filled: false };
             brush.icon(c, icon, at.x0 as f32 + 28.0, at.y0 as f32 + 22.87, ink);
@@ -400,7 +383,8 @@ fn tab_look(view: &View, tab: Tab) -> (Dress, Mark) {
 }
 
 fn draw_key(c: &mut Canvas, brush: &mut Brush, key: &Key) {
-    let ink = brush.button(c, key.at, key.radius, key.dress, WHITE, key.pressed);
+    let ink = key.dress.ink;
+    brush.button(c, key.at, key.radius, key.dress.ground, key.pressed);
     if key.lit {
         outline(c, key.at, key.radius, 4, GLASS);
     }
