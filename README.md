@@ -1,13 +1,26 @@
 # Synth for VioletOS
 
-Use the original browser app on your Violet phone. **A nearby Mac running Chrome and the Violet Apps companion is required.** The AArch64 app handles the screen and controls while the Mac renders Synth.
+A touch synthesizer and looper that runs on the phone itself: chord pads, eight sounds, dials, a looper with layers, and a library for your
+tracks. It needs no Mac and no network.
 
-1. [Download Violet Apps for Mac](https://github.com/Leanderlorenzo/Violet-Apps/releases/download/violetos-v2.0.0/Violet-Apps-2.0.0.zip). Unzip and open **Start Violet Apps.command**. Keep the Mac awake on the same Wi-Fi.
-2. In the VioletOS Store, install from **Leanderlorenzo/violetos-synth** or [download synth-aarch64.elf](https://github.com/Leanderlorenzo/violetos-synth/releases/latest/download/synth-aarch64.elf).
-3. Enter the address shown on the Mac. Compare the codes, tap Pair and type the matching code on the Mac.
+This is a port to Rust of the browser instrument in [`synth/`](synth/), with its own sound engine. The screen, the sounds and the
+looper follow the original.
 
-[Setup and privacy](violet/README.md) · [Original source](synth/) · [Original HTML](Titles/Synth.html) · [Full collection](https://github.com/Leanderlorenzo/Violet-Apps/tree/01002791f9a7d273ac290c5385bc386c2d012136)
+- On [VioletOS.dev](https://violetos.dev) it is on the Home screen.
+- On another VioletOS phone, install `synth-aarch64.elf` from the [latest release](https://github.com/xlab/violetos-synth/releases/latest).
 
-Build this title with Violet Agent on macOS by running `python3 violet/build.py`. The result is `violet/dist/synth-aarch64.elf`. The build uses the VioletOS package ID `synth`.
+## Build
 
-The [previous standalone version](https://github.com/Leanderlorenzo/violetos-synth/releases/tag/v1.0.0) remains available. Its saved data stays separate.
+The app is in [`app/`](app/). With Rust and Zig (or clang) on macOS or Linux:
+
+```sh
+rustup target add aarch64-unknown-linux-musl --toolchain stable
+app/build.sh          # app/dist/synth-aarch64.elf
+```
+
+`app/vendor` has a copy of VioletOS's library for apps.
+
+## The original
+
+[Leanderlorenzo/violetos-synth](https://github.com/Leanderlorenzo/violetos-synth) shows the browser instrument on the phone while a Mac
+nearby runs it. That version is in [`violet/`](violet/) and [`synth/`](synth/).
